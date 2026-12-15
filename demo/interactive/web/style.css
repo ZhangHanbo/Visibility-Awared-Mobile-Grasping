@@ -1,0 +1,59 @@
+:root {
+  --background: #eeefe9;
+  --surface: #fffefa;
+  --ink: #212b27;
+  --green: #265b4a;
+}
+
+.site-header-inner { min-height: 68px; }
+.divider { margin: 0 6px; color: #9aa29b; }
+.workspace { grid-template-columns: minmax(0, 1fr) minmax(290px, 344px); }
+.preview-placeholder { aspect-ratio: 4 / 3; }
+.position small { color: var(--quiet); }
+.position output { font-variant-numeric: tabular-nums; }
+.mode-fields { display: grid; gap: 12px; }
+.mode-select { border-top: 1px solid var(--line); padding-top: 14px; }
+.mode-fields input[type="text"], .mode-fields textarea {
+  width: 100%;
+  min-height: 38px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font: .82rem/1.5 ui-monospace, Menlo, monospace;
+}
+.mode-fields textarea { resize: vertical; }
+.secondary-button {
+  min-height: 36px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--green-dark);
+  padding: 6px 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.secondary-button:enabled:hover { background: var(--green-soft); }
+.secondary-button:disabled { color: #6e766f; }
+.prerequisite { color: var(--amber); font-size: .84rem; overflow-wrap: anywhere; }
+.detail .panel-header { border-bottom: 1px solid var(--line); }
+.detail-content { display: grid; gap: 10px; padding: 15px 18px; }
+.plan-preview { grid-template-columns: minmax(140px, 1fr) minmax(180px, 1.2fr); align-items: start; }
+.small-label { color: var(--quiet); font-size: .82rem; margin: 8px 0 3px; }
+#arm-preview { font: .83rem/1.5 ui-monospace, Menlo, monospace; overflow-wrap: anywhere; }
+#path-preview { display: block; width: 100%; border: 1px solid var(--line); border-radius: 7px; }
+#result-details { display: flex; flex-wrap: wrap; gap: 12px 20px; }
+#result-details dt { color: var(--quiet); font-size: .82rem; }
+#result-details dd { margin: 0; }
+#result-error { color: var(--red); }
+#video { display: block; width: 100%; background: #242c27; border-radius: 6px; }
+#download { display: inline-block; margin-top: 8px; color: var(--green-dark); }
+
+@media (max-width: 775px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 480px) {
+  .environment { font-size: .74rem; }
+  .plan-preview { grid-template-columns: minmax(0, 1fr); }
+}

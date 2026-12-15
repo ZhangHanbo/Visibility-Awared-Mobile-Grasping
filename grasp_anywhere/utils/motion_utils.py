@@ -363,18 +363,14 @@ def move_to_config_with_replanning(
 
                 if plan_result and plan_result["success"]:
                     log.info("Replanning successful.")
-                    benchmark_manager = getattr(
-                        robot.robot_env, "benchmark_manager", None
-                    )
-                    if benchmark_manager is not None:
-                        try:
-                            benchmark_manager.record_navigation_replan(
-                                base_configs,
-                                plan_result["base_configs"],
-                                current_base,
-                            )
-                        except Exception as exc:
-                            log.warning(f"Could not record dynamic path change: {exc}")
+                    try:
+                        robot.robot_env.record_navigation_replan(
+                            base_configs,
+                            plan_result["base_configs"],
+                            current_base,
+                        )
+                    except Exception as exc:
+                        log.warning(f"Could not record dynamic path change: {exc}")
                     arm_path = plan_result["arm_path"]
                     base_configs = plan_result["base_configs"]
                     try:

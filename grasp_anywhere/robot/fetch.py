@@ -595,18 +595,7 @@ class Fetch:
         Returns:
             4x4 transformation matrix for camera pose in world frame
         """
-        # Get base pose from joint dict
-        base_joint_names = self.robot_env.agent.base_joint_names
-        base_x = joint_dict[base_joint_names[0]]
-        base_y = joint_dict[base_joint_names[1]]
-        base_theta = joint_dict[base_joint_names[2]]
-
-        # Apply base offset for world frame
-        if hasattr(self.robot_env, "_qpos_base_offset"):
-            offset = self.robot_env._qpos_base_offset
-            base_x += offset[0]
-            base_y += offset[1]
-            base_theta += offset[2]
+        base_x, base_y, base_theta = self.robot_env.get_base_pose_from_joints(joint_dict)
 
         T_map_base = _create_transform_matrix(
             [base_x, base_y, 0], R.from_euler("z", base_theta).as_matrix()
@@ -922,23 +911,8 @@ class Fetch:
         """
         robot_filter_start_time = time()
 
-        # Get robot configuration from joint_dict
-        base_joint_names = self.robot_env.agent.base_joint_names
         current_joints = [joint_dict[name] for name in self.planning_joint_names]
-
-        # Get base from joint_dict
-        base_x = joint_dict[base_joint_names[0]]
-        base_y = joint_dict[base_joint_names[1]]
-        base_theta = joint_dict[base_joint_names[2]]
-
-        # Apply base offset for world frame
-        if hasattr(self.robot_env, "_qpos_base_offset"):
-            offset = self.robot_env._qpos_base_offset
-            base_x += offset[0]
-            base_y += offset[1]
-            base_theta += offset[2]
-
-        current_base = (base_x, base_y, base_theta)
+        current_base = self.robot_env.get_base_pose_from_joints(joint_dict)
 
         # Set base in VAMP
         self.set_base_params(current_base[2], current_base[0], current_base[1])

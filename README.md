@@ -95,9 +95,6 @@ library used by this codebase.
 
 ## External Services
 
-The grasp generation client expects a local HTTP service at
-`http://localhost:4003`. It must expose `/sample_grasp`.
-
 Perception services (GraspNet, OWL-ViT, SAM) are provided as a git submodule
 under [`third_party/perception_services`](third_party/perception_services/README.md).
 See its README for setup and launch instructions.
@@ -105,6 +102,7 @@ See its README for setup and launch instructions.
 | Service   | Default URL            | Description                    |
 |-----------|------------------------|--------------------------------|
 | GraspNet  | `http://localhost:4003` | 6-DOF grasp pose prediction   |
+| ContactDiffusion | `http://127.0.0.1:4004` | Opt-in Fetch grasp detection |
 | OWL-ViT   | `http://localhost:4000` | Open-vocabulary object detection |
 | SAM       | `http://localhost:4001` | Segment Anything mask prediction |
 
@@ -116,6 +114,71 @@ services:
   owl_url: "http://localhost:4000"
   sam_url: "http://localhost:4001"
 ```
+
+### Grasp detection APIs
+
+All five schedulers call `predict_grasps` with RGB-D and a target mask. Python
+callers can select any of these `GraspingConfig.mode` values.
+
+| Mode | HTTP route | Request fields |
+|------|------------|----------------|
+| `depth_segmentation` | `POST /sample_grasp` | PNG/base64 `image_rgb`, `image_depth` in mm, and `segmap`, row-major `K`, and `segmap_id` (1 for the client) |
+| `pointcloud_segmentation` | `POST /sample_grasp_with_context` | Camera-frame XYZ arrays `full_pc` and `segment_pc` in metres |
+| `pointcloud_zoom_segmentation` | `POST /sample_grasp_with_context` | Camera-frame XYZ arrays after the client's zoom, crop, and target densification |
+
+The Python API accepts depth in metres and returns `(poses, scores)` with shapes
+`(N, 4, 4)` and `(N,)`, ranked by descending score. The server returns the poses
+as `pred_grasps_cam` in the camera optical frame. The client reverses the zoom
+transform when applicable. Service errors propagate and an empty successful
+prediction returns empty arrays.
+
+The Contact-GraspNet server pinned by `third_party/perception_services` exposes
+the depth and health routes. ContactDiffusion also supports both point-cloud
+modes through `/sample_grasp_with_context`.
+
+### Use ContactDiffusion for Fetch
+
+Run the service in the ContactDiffusion environment. Provide the exported
+parallel-jaw checkpoint trained for two contacts and its matching observation
+preprocessor. Both artifacts come from the parallel-jaw training pipeline. The
+published `contactdiffusion-v7.pt` weights are for the five-contact O30i hand.
+Use a ContactDiffusion checkout containing `fetch_service.py`.
+
+```bash
+python -m pip install -r requirements-fetch.txt
+python fetch_service.py \
+    --checkpoint /path/to/two-contact.pt \
+    --preprocessor /path/to/checkpoint_preprocessing.py
+```
+
+Add `contactdiffusion_url` to `services` in the Visibility config you run. This
+URL takes precedence over `graspnet_url`. Optionally set `grasp_timeout` in
+seconds. It defaults to 120 for ContactDiffusion and 30 for GraspNet.
+
+```yaml
+services:
+  contactdiffusion_url: "http://127.0.0.1:4004"
+  grasp_timeout: 120
+  owl_url: "http://localhost:4000"
+  sam_url: "http://localhost:4001"
+```
+
+After editing `grasp_anywhere/configs/maniskill_fetch.yaml`, run one task to
+check the service from the benchmark.
+
+```bash
+pixi run python experiments/run_maniskill_benchmark.py \
+    --config grasp_anywhere/configs/maniskill_fetch.yaml \
+    --scenes scene_0 --task-ids 0 --parallel --num-processes 1 -g 0
+```
+
+ContactDiffusion requires a calibrated `base_from_camera` 4×4 transform from the
+camera optical frame into the Z-up Fetch base frame. The schedulers provide it
+from the same robot state used for the depth capture. Direct Python callers pass
+it to `predict_grasps`. The client uses ContactDiffusion's geometric ranking
+and accepts zero scores. The confidence cutoff for zoomed point clouds applies
+only to GraspNet scores. The ContactDiffusion HTTP response also includes
+`contact_pts`, the two camera-frame contacts for each grasp.
 
 ## Gazebo / ROS Setup
 
@@ -133,6 +196,47 @@ roslaunch fetch_drivers whole_body_controller.launch controller_type:=mpc
 
 ## Quick Start
 
+### Mac interactive demo with remote planning
+
+Run the simulator and browser on the Mac and use an SSH tunnel to a Linux or
+WSL planner host. The demo supports mobile grasping, standalone whole-body
+planning, and goal IK with local execution and replay.
+[Setup, launcher commands, and API examples](demo/interactive/README.md).
+
+### Browser grasp demo
+
+Run the demo on the Linux NVIDIA machine hosting ManiSkill. Install the Pixi
+environment, download the ReplicaCAD and YCB assets and planning maps using the
+installation commands above, and install FFmpeg with the `libx264` encoder.
+Start the Contact-GraspNet service on port 4003, then launch the demo from this
+repository:
+
+```bash
+pixi run grasp-demo
+```
+
+Open [the local demo](http://127.0.0.1:8765). When running the simulator on a
+remote machine, forward the app port before opening the same URL locally:
+
+```bash
+ssh -N -L 8765:127.0.0.1:8765 <gpu-host>
+```
+
+The demo defaults to the visibility-aware planner, Contact-GraspNet, and the
+strawberry in `scene_7`. Load the preview, select a target from the catalog,
+and optionally click a clear floor or furniture surface to move it. The
+displayed XYZ shows the resulting target pose in metres. Choose a planner,
+detector, and advanced options, then run the task. The scene and Fetch head
+camera appear live. Each run saves its settings, outcome, and video to
+`results/grasp_demo/<run-id>/`.
+
+Automatic map selection uses the scene's canonical point cloud when present
+and live depth otherwise. Use **Canonical map** to require a benchmark map or
+**Live depth** to use the robot's observations alone. The result records which
+map source was used. The optional ContactDiffusion detector needs the
+two-contact service described above. Override detector addresses or the
+FFmpeg path with `pixi run grasp-demo --help`.
+
 ### ManiSkill (Simulation)
 
 ```bash
@@ -142,6 +246,26 @@ pixi run python experiments/run_maniskill_benchmark.py \
     --config grasp_anywhere/configs/maniskill_fetch.yaml \
     --benchmark resources/grasp_benchmark.json
 ```
+
+For an unknown-scene rerun, select live depth and point the runner at a
+compatible set of kinematic maps. The example runs all 400 static tasks with
+one repeat seed.
+
+```bash
+python -m experiments.run_maniskill_benchmark \
+    --config grasp_anywhere/configs/maniskill_fetch.yaml \
+    --map-source live_depth --maps-dir /path/to/maps --seed 0 \
+    --minimum-lift-m 0.10 --command-lift-m 0.12 --headless \
+    --run-dir results/replication/seed-0/static
+```
+
+Use `grasp_anywhere/configs/maniskill_fetch_dynamic_easy.yaml` and a separate
+run directory for the moving-obstacle condition. This evaluates the 10 cm
+criterion as a rise from the settled object center sustained during the
+monitored hold. The 12 cm motion command gives the controller clearance
+margin. The runner checkpoints each trial and can resume the same inputs in
+the same directory with `--resume`. Table I aggregates five repeats.
+[Paper protocol and results](https://arxiv.org/html/2605.02487v5#S5.SS2)
 
 ### Gazebo (ROS)
 
@@ -217,7 +341,7 @@ All configuration is done through YAML files in `grasp_anywhere/configs/`:
 Key configuration sections:
 
 - **`planning`** — scheduler type, manipulation radius, replanning, ICP refinement, map paths
-- **`services`** — GraspNet / OWL / SAM server URLs
+- **`services`** — GraspNet or ContactDiffusion, OWL-ViT, and SAM server URLs
 - **`gaze`** — gaze optimizer parameters (lookahead, decay, joint priorities)
 - **`monitor`** — contact force threshold, hold duration, slip tolerance
 - **`benchmark`** — dynamic challenge flags, trigger distance

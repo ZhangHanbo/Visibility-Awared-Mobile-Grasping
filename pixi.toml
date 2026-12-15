@@ -136,6 +136,7 @@ roscore = "roscore"
 # The interactive RoboMesh demo node (click-to-grasp + chat views). See
 # experiments/robomesh/README.md for the full local/browser setup.
 robomesh = "python experiments/robomesh/maniskill_robomesh_node.py"
+grasp-demo = "python -m experiments.grasp_demo.app"
 
 # ---------------------------------------------------------------------------
 # `rl` sub-environment — MS-HAB learning baseline (see baseline/RL/).

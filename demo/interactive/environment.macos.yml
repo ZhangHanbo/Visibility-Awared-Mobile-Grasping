@@ -1,0 +1,29 @@
+name: mobile_grasp
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.11
+  - numpy=1.26.4
+  - moltenvk
+  - libvulkan-loader
+  - vulkan-tools
+  - pip
+  - pip:
+      - numpy==1.26.4
+      - opencv-python==4.11.0.86
+      - scipy==1.15.3
+      - mani-skill==3.0.1
+      - sapien==3.0.3
+      - torch>=2.7,<3
+      - flask>=3.1,<4
+      - pydantic>=2.11,<3
+      - websockets>=15,<17
+      - requests>=2.32,<3
+      - pillow>=10
+      - imageio-ffmpeg>=0.6,<1
+      - rich>=13,<16
+      - pyyaml>=6,<7
+      - pytest>=8,<10
+      - fastapi>=0.115,<1
+      - httpx>=0.28,<1

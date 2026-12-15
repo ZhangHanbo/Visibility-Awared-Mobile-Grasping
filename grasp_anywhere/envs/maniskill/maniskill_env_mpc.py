@@ -40,6 +40,8 @@ class ManiSkillEnv(RobotEnv):
         camera_height: int = 480,
         camera_fov: Optional[float] = None,
         render_camera_size: Optional[Tuple[int, int]] = None,
+        sim_backend: Optional[str] = None,
+        render_backend: Optional[str] = None,
     ):
         # Force joint velocity control by default (caller may override if needed)
         self.control_mode = control_mode
@@ -58,6 +60,10 @@ class ManiSkillEnv(RobotEnv):
                 "width": int(render_camera_size[0]),
                 "height": int(render_camera_size[1]),
             }
+        if sim_backend is not None:
+            render_kwargs["sim_backend"] = sim_backend
+        if render_backend is not None:
+            render_kwargs["render_backend"] = render_backend
         self.env = gym.make(
             env_id,
             robot_uids=robot_uids,
@@ -478,6 +484,7 @@ class ManiSkillEnv(RobotEnv):
             # Reset benchmark manager to clear dynamic obstacles from the scene
             self.benchmark_manager.reset()
             obs, info = self.env.reset(seed=seed)
+            self.agent = self.env.unwrapped.agent
         with self._lock:
             self.obs = obs
             self._overlay_once.clear()
@@ -499,14 +506,19 @@ class ManiSkillEnv(RobotEnv):
 
     def get_joint_states(self) -> Tuple[List[str], List[float]]:
         with self._lock:
-            qpos = self.obs["state"]
-            if isinstance(qpos, torch.Tensor):
-                qpos = qpos.detach().cpu().numpy()
-            if qpos.ndim == 2:
-                qpos = qpos[0]
+            obs = self.obs
+        return self._joint_states_from_observation(obs)
+
+    def _joint_states_from_observation(self, observation):
+        state = observation["state"]
+        if isinstance(state, torch.Tensor):
+            state = state.detach().cpu().numpy()
+        if state.ndim == 2:
+            state = state[0]
         with self._env_lock:
             joint_names = [j.name for j in self.agent.robot.active_joints]
-        return joint_names, qpos.tolist()
+        # ManiSkill flattens qpos, qvel and optional controller state, in that order.
+        return joint_names, state[: len(joint_names)].tolist()
 
     def get_rgb(self) -> np.ndarray:
         with self._lock:
@@ -586,6 +598,28 @@ class ManiSkillEnv(RobotEnv):
             y = qy + dy
             return (x, y, th)
 
+    def get_base_pose_from_joints(self, joints):
+        """Convert a synchronized simulation joint snapshot to a world base pose."""
+        with self._lock:
+            x, y, yaw = (
+                float(joints[name]) + float(offset)
+                for name, offset in zip(self.agent.base_joint_names, self._qpos_base_offset)
+            )
+        return x, y, float(np.arctan2(np.sin(yaw), np.cos(yaw)))
+
+    def get_target_segmentation_id(self, target_actor):
+        if not target_actor:
+            return None
+        with self._env_lock:
+            scene = self.env.unwrapped.scene
+            actors = scene.get_all_actors()
+            match = next((actor for actor in actors if actor.name == target_actor), None)
+            if match is None:
+                match = next((actor for actor in actors if target_actor in actor.name), None)
+            if match is not None:
+                return int(match.per_scene_id)
+        return None
+
     def get_camera_pose(
         self, camera_frame: str = "head_camera_rgb_optical_frame"
     ) -> np.ndarray:
@@ -615,20 +649,10 @@ class ManiSkillEnv(RobotEnv):
             rgb_data = rgb_data.detach().cpu().numpy()
         rgb = rgb_data[0]
 
-        qpos = obs_snapshot["state"]
-        if isinstance(qpos, torch.Tensor):
-            qpos = qpos.detach().cpu().numpy()
-        if qpos.ndim == 2:
-            qpos = qpos[0]
-
         segmentation_data = obs_snapshot["sensor_data"]["fetch_head"]["segmentation"]
         if isinstance(segmentation_data, torch.Tensor):
             segmentation_data = segmentation_data.detach().cpu().numpy()
         segmentation = segmentation_data[0]
-
-        # Get joint names (doesn't depend on obs)
-        with self._env_lock:
-            joint_names = [j.name for j in self.agent.robot.active_joints]
 
         # Get intrinsics (camera parameters are static)
         intrinsics = self.get_camera_intrinsics()
@@ -638,7 +662,7 @@ class ManiSkillEnv(RobotEnv):
             "depth": depth,
             "segmentation": segmentation,
             "intrinsics": intrinsics,
-            "joint_states": (joint_names, qpos.tolist()),
+            "joint_states": self._joint_states_from_observation(obs_snapshot),
         }
 
     # ===== Motion APIs (same signatures) =====
@@ -691,6 +715,15 @@ class ManiSkillEnv(RobotEnv):
             self._merged_traj.clear()
             self._last_waypoint_idx = 0
             self._body_abs_target[2] = np.nan
+
+    def stop_all_motion(self):
+        """Clear queued and manual motion atomically, retaining the gripper target."""
+        with self._lock:
+            self._merged_traj.clear()
+            self._last_waypoint_idx = 0
+            self._overlay_once.clear()
+            self._overlay_persistent.clear()
+            self._body_abs_target[:] = np.nan
 
     def is_motion_done(self) -> bool:
         self.raise_if_background_failed()

@@ -1,0 +1,8 @@
+ssh_host: lab-5090
+remote_port: 8769
+forwarded_port: 18769
+browser_port: 8875
+connect_timeout: 8
+request_timeout: 40
+heartbeat_timeout: 18
+detector_url: http://127.0.0.1:4003

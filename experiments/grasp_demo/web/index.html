@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mobile Grasping Demo</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="site-header-inner">
+      <h1>Mobile Grasping</h1>
+      <span class="environment">ManiSkill simulation</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <div class="viewer-column">
+      <section class="panel viewer" aria-labelledby="viewer-title">
+        <div class="panel-header viewer-toolbar">
+          <h2 id="viewer-title">Scene view</h2>
+          <div class="view-select" role="group" aria-label="Camera view">
+            <button type="button" id="view-overview" data-view="overview" aria-pressed="true" disabled>Overview</button>
+            <button type="button" id="view-topdown" data-view="topdown" aria-pressed="false" disabled>Top-down</button>
+          </div>
+        </div>
+        <div class="preview-surface" id="preview-surface">
+          <div class="preview-placeholder" id="preview-placeholder">Waiting for a scene preview</div>
+          <img id="preview-image" alt="Simulation preview" tabindex="-1" hidden>
+          <span class="click-marker" id="click-marker" aria-hidden="true" hidden></span>
+        </div>
+        <div class="viewer-footer">
+          <p id="viewer-instructions">Select a scene and target to load the preview.</p>
+          <p class="visually-hidden" id="placement-keys">Use the arrow keys to move the placement cursor, then press Enter to place the target.</p>
+          <button type="button" class="text-button" id="load-preview" hidden>Load preview</button>
+        </div>
+      </section>
+
+      <section class="panel result" id="result-panel" aria-labelledby="result-title" hidden>
+        <div class="panel-header">
+          <h2 id="result-title">Run result</h2>
+          <span class="result-status" id="result-status"></span>
+        </div>
+        <dl class="result-metrics" id="result-metrics" hidden>
+          <div><dt>Planner</dt><dd id="result-planner">—</dd></div>
+          <div><dt>Object hold</dt><dd id="result-hold">—</dd></div>
+          <div><dt>Collision</dt><dd id="result-collision">—</dd></div>
+          <div><dt>Map</dt><dd id="result-map">—</dd></div>
+        </dl>
+        <p class="result-message" id="result-message" hidden></p>
+        <p class="result-message" id="replay-error" hidden></p>
+        <div class="replay" id="replay-panel" hidden>
+          <video id="replay-video" controls playsinline preload="metadata" aria-label="Grasp run replay"></video>
+          <a id="replay-download" download>Download MP4</a>
+        </div>
+      </section>
+    </div>
+
+    <aside class="setup-column">
+      <section class="panel setup" aria-labelledby="setup-title">
+        <div class="panel-header"><h2 id="setup-title">Setup</h2></div>
+        <form id="setup-form" class="setup-form">
+          <div class="field">
+            <label for="scene">Scene</label>
+            <select id="scene" disabled></select>
+          </div>
+          <div class="field">
+            <label for="task">Target</label>
+            <select id="task" disabled></select>
+          </div>
+          <div class="position">
+            <span>Target position</span>
+            <output id="target-position" aria-label="World position in metres">—</output>
+            <button type="button" class="text-button" id="reset-target" disabled>Reset position</button>
+          </div>
+          <div class="field method-field">
+            <label for="method">Planner method</label>
+            <select id="method" disabled></select>
+          </div>
+          <div class="field">
+            <label for="detector">Grasp detector</label>
+            <select id="detector" disabled></select>
+          </div>
+
+          <details class="advanced">
+            <summary>Advanced settings</summary>
+            <div class="advanced-fields">
+              <div class="field">
+                <label for="map-source">Map source</label>
+                <select id="map-source" disabled>
+                  <option value="auto">Automatic</option>
+                  <option value="canonical">Canonical map</option>
+                  <option value="live_depth">Live depth</option>
+                </select>
+              </div>
+              <label class="check-field"><input id="replanning" type="checkbox" disabled> Enable replanning</label>
+              <label class="check-field"><input id="dynamic-obstacles" type="checkbox" disabled> Enable dynamic obstacles</label>
+              <div class="field" id="attempts-field" hidden>
+                <label for="max-attempts">Grasp attempts</label>
+                <input id="max-attempts" type="number" min="1" max="10" step="1" inputmode="numeric" required disabled>
+              </div>
+            </div>
+          </details>
+
+          <button class="primary-button" type="submit" id="run-grasp" disabled>Run grasp</button>
+        </form>
+      </section>
+
+      <section class="panel activity" aria-labelledby="activity-title">
+        <div class="panel-header">
+          <h2 id="activity-title">Run status</h2>
+          <span class="phase" id="phase" data-phase="idle">Connecting</span>
+        </div>
+        <p class="activity-message" id="activity-message" role="status">Connecting to the simulator…</p>
+        <p class="activity-error" id="activity-error" role="alert" hidden></p>
+        <button type="button" class="text-button reconnect" id="reconnect" hidden>Reconnect</button>
+      </section>
+    </aside>
+    <noscript>Enable JavaScript to use the simulation controls.</noscript>
+  </main>
+</body>
+</html>

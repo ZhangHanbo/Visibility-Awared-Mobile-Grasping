@@ -118,9 +118,7 @@ class Scheduler:
         from grasp_anywhere.grasping_client.config import GraspingConfig
 
         services = self.config.get("services", {})
-        self.grasping_config = GraspingConfig(
-            url=services.get("graspnet_url", "http://localhost:4003")
-        )
+        self.grasping_config = GraspingConfig.from_services(services)
         self.sam_client = SamClient(
             SamConfig(url=services.get("sam_url", "http://localhost:4001"))
         )
@@ -260,13 +258,9 @@ class Scheduler:
                         )
 
                         if target_model_id is not None and segmentation is not None:
-                            # Look up per_scene_id from scene.actors by model_id
-                            scene = self.robot.robot_env.env.unwrapped.scene
-                            seg_id = None
-                            for actor in scene.actors.values():
-                                if target_model_id in actor.name:
-                                    seg_id = actor._objs[0].per_scene_id
-                                    break
+                            seg_id = self.robot.robot_env.get_target_segmentation_id(
+                                target_model_id
+                            )
                             mask = mask_from_segmentation_id(segmentation, seg_id)
                         elif segmentation is not None:
                             mask = mask_from_uv(segmentation, (u, v))
@@ -359,6 +353,7 @@ class Scheduler:
                         segmap=segmap,
                         K=camera_intrinsic,
                         visualize=self.enable_visualization,
+                        base_from_camera=camera_pose_base,
                     )
 
                     if pred_grasps_cam is not None and len(pred_grasps_cam) > 0:
@@ -553,10 +548,9 @@ class Scheduler:
                     rospy.sleep(2.0)
 
                     # Trigger Dynamic Benchmark obstacles (manipulation phase) - after prepose, looking at object
-                    if hasattr(self.robot.robot_env, "benchmark_manager"):
-                        self.robot.robot_env.benchmark_manager.spawn_manipulation_obstacles(
-                            np.array(object_center)
-                        )
+                    self.robot.robot_env.spawn_manipulation_obstacles(
+                        np.array(object_center)
+                    )
 
                     self.attempt_outcomes.append(current_outcome)
                     continue  # Go to the next attempt in the for loop

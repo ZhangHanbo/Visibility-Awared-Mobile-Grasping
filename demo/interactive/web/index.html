@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Fetch Interactive</title>
+  <link rel="stylesheet" href="/assets/shared.css">
+  <link rel="stylesheet" href="/assets/style.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="site-header-inner">
+      <h1>Fetch Interactive</h1>
+      <div class="environment">Local ManiSkill <span class="divider">/</span> <span id="connection">Checking SSH</span></div>
+    </div>
+  </header>
+  <main class="workspace">
+    <div class="viewer-column">
+      <section class="panel viewer" aria-labelledby="scene-view">
+        <div class="panel-header">
+          <h2 id="scene-view">Scene view</h2>
+          <div class="view-select" role="group" aria-label="Camera view">
+            <button type="button" data-view="overview" aria-pressed="true">Overview</button>
+            <button type="button" data-view="topdown" aria-pressed="false">Top-down</button>
+          </div>
+        </div>
+        <div id="surface" class="preview-surface">
+          <p id="placeholder" class="preview-placeholder">Loading scene controls…</p>
+          <img id="frame" alt="Local Fetch and target in the selected scene" hidden>
+        </div>
+        <div class="viewer-footer">
+          <p id="placement-help">Load the scene to position the target.</p>
+          <button id="reset" type="button" class="text-button" disabled>Reset position</button>
+        </div>
+      </section>
+
+      <section id="plan-panel" class="panel detail" aria-labelledby="plan-title" hidden>
+        <div class="panel-header">
+          <h2 id="plan-title">Plan preview</h2>
+          <button id="execute" type="button" class="primary-button" hidden>Execute in simulation</button>
+        </div>
+        <div class="detail-content plan-preview">
+          <div>
+            <p id="waypoints"></p>
+            <p class="small-label">Torso and arm goal</p>
+            <output id="arm-preview"></output>
+          </div>
+          <canvas id="path-preview" width="520" height="270" aria-label="Top-down preview of the Fetch base path in world coordinates" role="img" hidden></canvas>
+        </div>
+      </section>
+
+      <section id="result-panel" class="panel detail" aria-labelledby="result-title" hidden>
+        <div class="panel-header"><h2 id="result-title">Run result</h2><output id="result-status"></output></div>
+        <div class="detail-content">
+          <dl id="result-details"></dl>
+          <p id="result-error" role="alert" hidden></p>
+          <div id="replay" hidden>
+            <video id="video" controls playsinline preload="metadata" aria-label="Local simulator replay"></video>
+            <a id="download" download="replay.mp4">Download MP4</a>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <aside class="setup-column">
+      <section class="panel setup" aria-labelledby="setup-title">
+        <div class="panel-header"><h2 id="setup-title">Experiment setup</h2></div>
+        <form id="controls" class="setup-form">
+          <div class="field">
+            <label for="scene">Scene</label>
+            <select id="scene" disabled></select>
+          </div>
+          <div class="field">
+            <label for="target">Target</label>
+            <select id="target" disabled></select>
+          </div>
+          <div class="position">
+            <span>Target XYZ <small>m</small></span>
+            <output id="position">—</output>
+          </div>
+          <button id="load" type="button" class="secondary-button" disabled>Load scene</button>
+          <div class="field mode-select">
+            <label for="mode">Operation</label>
+            <select id="mode">
+              <option value="grasp">Mobile grasp</option>
+              <option value="motion">Whole-body plan</option>
+              <option value="ik">Goal IK</option>
+            </select>
+          </div>
+          <div class="mode-fields" id="grasp-fields">
+            <div class="field"><label for="method">Planner method</label><select id="method"></select></div>
+            <div class="field"><label for="detector">Grasp detector</label><select id="detector"></select></div>
+            <details class="advanced">
+              <summary>Grasp settings</summary>
+              <div class="advanced-fields">
+                <div class="field">
+                  <label for="map-source">Map source</label>
+                  <select id="map-source">
+                    <option value="auto">Automatic</option>
+                    <option value="canonical">Canonical map</option>
+                    <option value="live_depth">Live depth</option>
+                  </select>
+                </div>
+                <label class="check-field"><input id="replanning" type="checkbox" checked> Replanning</label>
+                <label class="check-field"><input id="dynamic" type="checkbox"> Dynamic obstacles</label>
+                <div id="attempts-field" class="field">
+                  <label for="attempts">Grasp attempts</label>
+                  <input id="attempts" type="number" min="1" max="10" value="5">
+                </div>
+              </div>
+            </details>
+          </div>
+          <div class="mode-fields" id="motion-fields" hidden>
+            <div class="field"><label for="goal-base">Base goal · X, Y, yaw</label><input id="goal-base" type="text" autocomplete="off"></div>
+            <div class="field"><label for="goal-arm">Torso and arm goal · 8 joints</label><textarea id="goal-arm" rows="2" spellcheck="false"></textarea></div>
+            <button id="current-motion" type="button" class="text-button">Use current joints</button>
+          </div>
+          <div class="mode-fields" id="ik-fields" hidden>
+            <div class="field"><label for="goal-xyz">Gripper goal · world X, Y, Z</label><input id="goal-xyz" type="text" autocomplete="off"></div>
+            <div class="field"><label for="goal-xyzw">Gripper orientation · X, Y, Z, W</label><input id="goal-xyzw" type="text" autocomplete="off"></div>
+            <button id="current-ik" type="button" class="text-button">Use current gripper pose</button>
+          </div>
+          <p id="prerequisite" class="prerequisite" hidden></p>
+          <button id="submit" class="primary-button" type="submit" disabled>Run grasp</button>
+          <button id="cancel" class="secondary-button" type="button" hidden>Stop motion</button>
+        </form>
+      </section>
+      <section class="panel activity" aria-labelledby="status-title">
+        <div class="panel-header"><h2 id="status-title">Run status</h2><span id="phase" class="phase" data-phase="idle">Idle</span></div>
+        <p id="activity" class="activity-message" role="status"></p>
+        <p id="error" class="activity-error" role="alert" hidden></p>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>

@@ -101,9 +101,7 @@ class NavPreposeScheduler:
         from grasp_anywhere.grasping_client.config import GraspingConfig
 
         services = self.config.get("services", {})
-        self.grasping_config = GraspingConfig(
-            url=services.get("graspnet_url", "http://localhost:4003")
-        )
+        self.grasping_config = GraspingConfig.from_services(services)
         self.sam_client = SamClient(
             SamConfig(url=services.get("sam_url", "http://localhost:4001"))
         )
@@ -306,12 +304,9 @@ class NavPreposeScheduler:
             if 0 <= u < W and 0 <= v < H:
                 # Use SAM or ground-truth segmentation
                 if target_model_id is not None and "segmentation" in snapshot:
-                    scene = self.robot.robot_env.env.unwrapped.scene
-                    seg_id = None
-                    for actor in scene.actors.values():
-                        if target_model_id in actor.name:
-                            seg_id = actor._objs[0].per_scene_id
-                            break
+                    seg_id = self.robot.robot_env.get_target_segmentation_id(
+                        target_model_id
+                    )
                     if seg_id is not None:
                         segmap = mask_from_segmentation_id(
                             snapshot["segmentation"], seg_id
@@ -330,12 +325,18 @@ class NavPreposeScheduler:
         segmap = segmap.astype(np.uint8)
 
         # Predict Grasps
+        base_from_camera = None
+        if self.grasping_config.uses_contactdiffusion:
+            base_from_camera = self.robot.compute_camera_pose_in_base_from_joints(
+                joint_dict
+            )
         pred_grasps_cam, scores = predict_grasps(
             self.grasping_config,
             rgb=rgb,
             depth=depth,
             segmap=segmap,
             K=camera_intrinsic,
+            base_from_camera=base_from_camera,
         )
 
         if pred_grasps_cam is None or len(pred_grasps_cam) == 0:

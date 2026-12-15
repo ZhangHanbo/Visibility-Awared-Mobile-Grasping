@@ -19,12 +19,14 @@ class GraspPlanner:
         max_ik_attempts=20,
         max_replan_attempts=5,
         enable_visualization=False,  # Control grasping visualization
+        lift_height_m=0.0,
     ):
         self.robot = robot
         self.grasp_depth_offset = grasp_depth_offset
         self.max_ik_attempts = max_ik_attempts
         self.max_replan_attempts = max_replan_attempts
         self.enable_visualization = enable_visualization
+        self.lift_height_m = lift_height_m
 
         if self.grasp_depth_offset != 0:
             log.info(f"Applying a grasp depth offset of {self.grasp_depth_offset}m.")
@@ -248,7 +250,7 @@ class GraspPlanner:
             if result is None:
                 return (False, "Failed to execute pre-grasp motion with IKFast.")
 
-        pre_grasp_joints = self.robot.get_arm_joint_values()
+        pre_grasp_config = self.robot.get_current_planning_joints()
 
         # Reset collision scene
         log.info("Resetting collision scene to initial static environment.")
@@ -269,7 +271,7 @@ class GraspPlanner:
             num_waypoints=20,
             target_frame="base",
         )
-        if result is None:
+        if result is None or result is False:
             return False, "Failed to execute Cartesian motion to grasp pose."
         time.sleep(0.5)
 
@@ -277,20 +279,24 @@ class GraspPlanner:
         self.robot.control_gripper(0.0)
         time.sleep(0.5)
 
-        # Return to pre-grasp pose to lift the object
         log.info("Lifting object with Cartesian interpolation.")
-
-        # Calculate lift target (Cartesian) from pre_grasp_joints (which are valid and reachable)
-        pre_grasp_full_config = [torso_pos] + pre_grasp_joints
-        pg_ee_pos_b, pg_ee_quat_b = self.robot.vamp_module.eefk(pre_grasp_full_config)
+        if self.lift_height_m > 0:
+            # The mobile base is level, so base +Z lifts away from the support.
+            config = self.robot.get_current_planning_joints()
+            pos, quat = self.robot.vamp_module.eefk(config)
+            lift_position = [pos[0], pos[1], pos[2] + self.lift_height_m]
+        else:
+            lift_position, quat = self.robot.vamp_module.eefk(pre_grasp_config)
         result = self.robot.send_cartesian_interpolated_motion(
-            pg_ee_pos_b,
-            pg_ee_quat_b,
+            lift_position,
+            quat,
             duration=3.0,
             num_waypoints=20,
             target_frame="base",
         )
-        if result is None:
+        if result is None or result is False:
+            if self.lift_height_m > 0:
+                return False, "Failed to execute the upward lift."
             log.warning(
                 "Warning: Failed to execute smooth lift motion, but object may be grasped."
             )

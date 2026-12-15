@@ -156,6 +156,24 @@ class RobotEnv(ABC):
         """Moves the robot's head to a given pan and tilt position."""
         raise NotImplementedError
 
+    def get_base_pose_from_joints(self, joints: Dict[str, float]):
+        """Return the world base pose for a synchronized joint snapshot when available."""
+        return self.get_base_pose()
+
+    def get_target_segmentation_id(self, target_actor: str) -> Optional[int]:
+        """Return the simulator instance ID for this actor, when available."""
+        return None
+
+    def spawn_manipulation_obstacles(self, target_position):
+        manager = getattr(self, "benchmark_manager", None)
+        if manager is not None:
+            manager.spawn_manipulation_obstacles(np.asarray(target_position))
+
+    def record_navigation_replan(self, previous_base_path, new_base_path, current_base):
+        manager = getattr(self, "benchmark_manager", None)
+        if manager is not None:
+            manager.record_navigation_replan(previous_base_path, new_base_path, current_base)
+
     def get_sensor_snapshot(self) -> Optional[Dict[str, Any]]:
         """
         Get depth, intrinsics, and joint states from the same timestep.

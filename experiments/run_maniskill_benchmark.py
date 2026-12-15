@@ -1,34 +1,92 @@
 #!/usr/bin/env python3
-"""
-ManiSkill Grasping Benchmark
-
-Success Criteria:
-  1. Gripper must be within 0.08m of target object
-  2. No non-gripper robot collisions with environment
-
-Evaluation: Single attempt per object, real-time monitoring during execution
-Collision Detection: Integrated into environment step loop, stops motion on collision or success
-"""
+"""Run the published ManiSkill task list with optional measured lift scoring."""
 import argparse
+import fcntl
+import hashlib
 import json
+import math
 import multiprocessing
 import os
+import random
 import re
 import sys
-import time
 import uuid
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime
+from pathlib import Path
 
 import yaml
 
 # Fix library path to use conda environment's libraries
-if "CONDA_PREFIX" in os.environ:
+if sys.platform == "linux" and "CONDA_PREFIX" in os.environ:
     conda_lib = os.path.join(os.environ["CONDA_PREFIX"], "lib")
     current_ld_path = os.environ.get("LD_LIBRARY_PATH", "")
     if conda_lib not in current_ld_path:
         os.environ["LD_LIBRARY_PATH"] = f"{conda_lib}:{current_ld_path}"
         # Re-exec the script with updated LD_LIBRARY_PATH
-        os.execv(sys.executable, [sys.executable] + sys.argv)
+        os.execv(sys.executable, sys.orig_argv)
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+MAP_NAMES = {
+    "capability_map_path": "capability_map.pkl",
+    "reachability_map_path": "reachability_map.pkl",
+    "torso_map_path": "torso_map.pkl",
+}
+
+FAILURE_COUNTS = {
+    "dynamic_path_unaffected": "dynamic_interaction_failures",
+    "collision": "collision_failures",
+    "grasping_failure": "grasping_failures",
+    "ik_failure": "ik_failures",
+    "out_of_reachability": "out_of_reachability",
+    "perception_failure": "perception_failure",
+    "planning_failure": "planning_failures",
+}
+
+
+def empty_summary():
+    return dict.fromkeys((
+        "total_tasks", "successful_tasks", "failed_tasks",
+        *FAILURE_COUNTS.values(), "dynamic_tasks", "dynamic_obstacle_spawned_tasks",
+        "dynamic_path_affected_tasks", "dynamic_replans",
+    ), 0)
+
+
+def summarize_tasks(tasks):
+    summary = empty_summary()
+    for task in tasks:
+        summary["total_tasks"] += 1
+        if task["success"]:
+            summary["successful_tasks"] += 1
+        else:
+            summary["failed_tasks"] += 1
+            summary[FAILURE_COUNTS[task["failure_reason"]]] += 1
+        if "dynamic_metrics" in task:
+            metrics = task["dynamic_metrics"]
+            summary["dynamic_tasks"] += 1
+            summary["dynamic_obstacle_spawned_tasks"] += int(bool(metrics["obstacle_spawned"]))
+            summary["dynamic_path_affected_tasks"] += int(bool(metrics["path_changed"]))
+            summary["dynamic_replans"] += int(metrics["replan_count"])
+    return summary
+
+
+def write_json(path, data):
+    path = Path(path)
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(data, stream, indent=2, allow_nan=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+
+
+def task_seed(seed, scene_id, task_id):
+    """Derive a stable NumPy/Python seed for any scene/task execution order."""
+    payload = f"{seed}:{scene_id}:{task_id}".encode()
+    return int.from_bytes(hashlib.blake2s(payload, digest_size=4).digest(), "little")
 
 
 def check_gripper_touching_object(
@@ -82,629 +140,341 @@ def init_worker(gpu_queue):
 
 def process_single_scene(args):
     (
-        scene_id,
-        scene_data,
-        config_path,
-        force_no_render,
-        save_trajectory,
-        trajectory_dir,
-        task_ids,
+        scene_id, scene_data, config_path, force_no_render, trajectory_dir,
+        task_ids, map_source, seed, minimum_lift_m, command_lift_m,
+        checkpoint_dir, sim_backend, render_backend,
     ) = args
 
-    with open(config_path, "r") as f:
-        config = yaml.safe_load(f)
+    with open(config_path, encoding="utf-8") as stream:
+        config = yaml.safe_load(stream)
+    tasks = scene_data["grasp_tasks"]
+    selected = list(range(len(tasks))) if task_ids is None else task_ids
+    checkpoint_dir = Path(checkpoint_dir) / scene_id
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
-    if force_no_render:
-        render_mode = None
-    else:
+    completed = {}
+    for task_id in selected:
+        checkpoint = checkpoint_dir / f"task_{task_id:03d}.json"
+        if checkpoint.is_file():
+            completed[task_id] = json.loads(checkpoint.read_text())
+    pending = [task_id for task_id in selected if task_id not in completed]
+    if pending:
+        import numpy as np
+        import torch
+
+        from grasp_anywhere.benchmark.maniskill_task import (
+            build_scheduler,
+            canonical_map_path,
+            configure_benchmark,
+            initialize_live_depth,
+            reset_scene,
+            run_grasp_trial,
+            scene_seed,
+            settled_target_position,
+        )
+        from grasp_anywhere.envs.maniskill.maniskill_env_mpc import ManiSkillEnv
+        from grasp_anywhere.utils.logger import log
+
         render_mode = config.get("debug", {}).get("render_mode", "human")
-        if render_mode == "None":
+        if force_no_render or render_mode == "None":
             render_mode = None
+        maps = [str(canonical_map_path(scene_data))] if map_source == "canonical" else []
+        if sys.platform == "darwin":
+            from experiments.grasp_demo.simulator import configure_macos_renderer
 
-    import numpy as np
-    import sapien
+            configure_macos_renderer()
+        sim_env = ManiSkillEnv(
+            env_id="ReplicaCAD_SceneManipulation-v1", robot_uids="fetch",
+            render_mode=render_mode, sim_backend=sim_backend, render_backend=render_backend,
+        )
+        try:
+            for task_id in pending:
+                started = datetime.now()
+                current_seed = None
+                if seed is not None:
+                    current_seed = task_seed(seed, scene_id, task_id)
+                    random.seed(current_seed)
+                    np.random.seed(current_seed)
+                    torch.manual_seed(current_seed)
+                task = tasks[task_id]
+                model_id = task["model_id"]
+                log.info("%s task %s/%s: %s", scene_id, task_id + 1, len(tasks), model_id)
+                spawned = reset_scene(sim_env, scene_seed(scene_id, scene_data), tasks, task_id)
+                target = spawned[task_id]
+                baseline = (
+                    settled_target_position(sim_env, target) if minimum_lift_m is not None else None
+                )
+                configure_benchmark(sim_env, config, task)
+                scheduler = build_scheduler(sim_env, config, config_path, maps)
+                if command_lift_m is not None:
+                    scheduler.grasp_planner.lift_height_m = command_lift_m
+                if map_source == "live_depth":
+                    initialize_live_depth(sim_env, scheduler.robot)
+                elif not len(scheduler.robot.scene.current_environment()):
+                    raise RuntimeError(f"Canonical scene map contains no usable points: {maps[0]}")
+                result, trajectory = run_grasp_trial(
+                    sim_env, scheduler, config, task_id, model_id, task["position"], target.name,
+                    record_trajectory=trajectory_dir is not None,
+                    minimum_lift_m=minimum_lift_m, target_actor=target,
+                    starting_z=None if baseline is None else float(baseline[2]),
+                )
+                # Retain the legacy result schema and exact catalog position.
+                del result["planner_success"], result["planner_message"]
+                result["position"] = task["position"]
+                result["trial_seed"] = current_seed
+                result["elapsed_s"] = (datetime.now() - started).total_seconds()
+                if trajectory is not None and trajectory_dir is not None:
+                    filename = f"{scene_id}_task{task_id:03d}_{model_id}.npy"
+                    np.save(Path(trajectory_dir) / filename, trajectory)
+                    result["trajectory_file"] = filename
 
-    from grasp_anywhere.core.closed_loop_scheduler import ClosedLoopScheduler
-    from grasp_anywhere.core.nav_manip_scheduler import NavManipScheduler
-    from grasp_anywhere.core.nav_prepose_scheduler import NavPreposeScheduler
-    from grasp_anywhere.core.scheduler import Scheduler
-    from grasp_anywhere.core.sequential_scheduler import SequentialScheduler
-    from grasp_anywhere.envs.maniskill.maniskill_env_mpc import ManiSkillEnv
-    from grasp_anywhere.robot.fetch import Fetch
+                write_json(checkpoint_dir / f"task_{task_id:03d}.json", result)
+                completed[task_id] = result
+                log.info(
+                    "%s task %s: %s | Collision free: %s | Hold success: %s | Lift: %s",
+                    scene_id, task_id, "SUCCESS" if result["success"] else "FAILED",
+                    not result["collision_detected"], result["hold_success"], result.get("lift_height_m"),
+                )
+                if "dynamic_metrics" in result:
+                    metrics = result["dynamic_metrics"]
+                    log.info(
+                        "Dynamic obstacle: spawned=%s | path_changed=%s | replans=%s",
+                        metrics["obstacle_spawned"], metrics["path_changed"], metrics["replan_count"],
+                    )
+        except Exception:
+            log.exception("Trial failed before checkpointing scene %s", scene_id)
+            raise
+        finally:
+            sim_env.close()
+    measured = [completed[task_id] for task_id in selected]
+    summary = summarize_tasks(measured)
+    success_rate = summary["successful_tasks"] / len(measured) if measured else 0.0
+    return scene_id, {"tasks": measured, "scene_success_rate": success_rate}, summary
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def run_benchmark():
+    from grasp_anywhere.benchmark.maniskill_task import canonical_map_path
     from grasp_anywhere.utils.logger import log
 
-    # Initialize ManiSkill environment
-    sim_env: ManiSkillEnv = ManiSkillEnv(
-        env_id="ReplicaCAD_SceneManipulation-v1",
-        robot_uids="fetch",
-        render_mode=render_mode,
-    )
-    from mani_skill.utils.building import actors
-
-    # Initialize local results variable to mimic global structure for compatibility with existing code
-    results = {
-        "summary": {
-            "total_tasks": 0,
-            "successful_tasks": 0,
-            "failed_tasks": 0,
-            "collision_failures": 0,
-            "grasping_failures": 0,
-            "out_of_reachability": 0,
-            "perception_failure": 0,
-            "planning_failures": 0,
-            "ik_failures": 0,
-            "dynamic_tasks": 0,
-            "dynamic_obstacle_spawned_tasks": 0,
-            "dynamic_path_affected_tasks": 0,
-            "dynamic_replans": 0,
-            "dynamic_interaction_failures": 0,
-        }
-    }
-
-    log.info(f"Processing scene: {scene_id}")
-
-    scene_results = {"tasks": [], "scene_success_rate": 0.0}
-    # results["scenes"][scene_id] = scene_results # Cannot set global dict in worker
-
-    # Get scene seed
-    seed = scene_data.get("seed")
-    if seed is None:
-        m = re.search(r"(\d+)$", scene_id)
-        seed = int(m.group(1)) if m else 0
-
-    # Get canonical map path
-    canonical_map_path = scene_data.get("canonical_map_path")
-    if not canonical_map_path:
-        sim_env.close()
-        return scene_id, scene_results, results["summary"]
-
-    canonical_map_path = os.path.expanduser(canonical_map_path)
-    if not os.path.isabs(canonical_map_path):
-        canonical_map_path = os.path.normpath(
-            os.path.join(os.getcwd(), canonical_map_path)
-        )
-
-    if not os.path.exists(canonical_map_path):
-        sim_env.close()
-        return scene_id, scene_results, results["summary"]
-
-    static_pcd_paths = [canonical_map_path]
-    grasp_tasks = scene_data.get("grasp_tasks", [])
-
-    # For each grasp task, run with trials and evaluation
-    for task_idx, task in enumerate(grasp_tasks):
-        if task_ids is not None and task_idx not in task_ids:
-            continue
-        # if task_idx != 18:
-        #     continue
-        log.info(f"Task {task_idx+1}/{len(grasp_tasks)}: {task['model_id']}")
-
-        task_result = {
-            "task_id": task_idx,
-            "model_id": task["model_id"],
-            "position": task["position"],
-            "collision_detected": False,
-            "gripper_touched_object": False,
-            "success": False,
-            "failure_reason": None,
-        }
-
-        # Reset environment for this task
-        sim_env.reset(seed=seed)
-
-        # Place ALL YCB objects in the scene
-        object_actors = {}
-        for i, t in enumerate(grasp_tasks):
-            model_id = t["model_id"]
-            position = np.asarray(t["position"], dtype=np.float32).reshape(-1, 3)[0]
-            orientation = np.asarray(t["orientation"], dtype=np.float32).reshape(-1, 4)[
-                0
-            ]
-
-            builder = actors.get_actor_builder(
-                sim_env.env.unwrapped.scene, id=f"ycb:{model_id}"
-            )
-            builder.initial_pose = sapien.Pose(p=position, q=orientation)
-            actor_name = f"ycb_{model_id}_{uuid.uuid4().hex[:8]}"
-            builder.build(name=actor_name)
-
-            if i == task_idx:
-                object_actors[model_id] = actor_name
-
-        # Initialize robot and scheduler
-        # Apply benchmark configuration to the environment's manager
-        benchmark_cfg = config.get("benchmark", {})
-
-        sim_env.benchmark_manager.enabled = bool(
-            benchmark_cfg.get("enable_dynamic_challenges", False)
-        )
-        sim_env.benchmark_manager.nav_trigger_distance = float(
-            benchmark_cfg.get("nav_trigger_distance", 1.7)
-        )
-        dynamic_manager_settings = {
-            "nav_obstacle_speed": ("obstacle_speed", float),
-            "nav_obstacle_xy_scale": ("nav_obstacle_xy_scale", float),
-            "nav_obstacle_min_xy_scale": (
-                "nav_obstacle_min_xy_scale",
-                float,
-            ),
-            "nav_spawn_preferred_distance": (
-                "nav_spawn_preferred_distance",
-                float,
-            ),
-            "nav_spawn_distance_min": ("nav_spawn_distance_min", float),
-            "nav_spawn_distance_max": ("nav_spawn_distance_max", float),
-            "nav_path_change_threshold": (
-                "nav_path_change_threshold",
-                float,
-            ),
-            "enable_manipulation_obstacles": (
-                "enable_manipulation_obstacles",
-                bool,
-            ),
-        }
-        for config_key, (
-            manager_attribute,
-            value_type,
-        ) in dynamic_manager_settings.items():
-            if config_key in benchmark_cfg:
-                setattr(
-                    sim_env.benchmark_manager,
-                    manager_attribute,
-                    value_type(benchmark_cfg[config_key]),
-                )
-        # Pass dynamic obstacle config if available for the current task
-        dynamic_obstacle_config = task.get("dynamic_obstacle")
-        if dynamic_obstacle_config:
-            sim_env.benchmark_manager.set_current_obstacle_config(
-                dynamic_obstacle_config
-            )
-        else:
-            sim_env.benchmark_manager.set_current_obstacle_config(None)
-
-        # Note: nav_trigger_velocity was removed from manager by user so we don't set it here.
-
-        fetch_robot = Fetch(
-            config_path=config_path,
-            robot_env=sim_env,
-            static_pcd_paths=static_pcd_paths,
-        )
-        scheduler_type = config.get("planning", {}).get("scheduler_type", "default")
-        if scheduler_type == "sequential":
-            log.info("Using SequentialScheduler")
-            scheduler = SequentialScheduler(robot=fetch_robot, config_path=config_path)
-        elif scheduler_type == "nav_manip":
-            log.info("Using NavManipScheduler (Decoupled Navigation & Manipulation)")
-            scheduler = NavManipScheduler(robot=fetch_robot, config_path=config_path)
-        elif scheduler_type == "nav_prepose":
-            log.info("Using NavPreposeScheduler (Nav+Manip with PreposeSampler)")
-            scheduler = NavPreposeScheduler(robot=fetch_robot, config_path=config_path)
-        elif scheduler_type == "closed_loop":
-            log.info("Using ClosedLoopScheduler (Minimal Prepose->Grasp Loop)")
-            scheduler = ClosedLoopScheduler(robot=fetch_robot, config_path=config_path)
-        else:
-            log.info("Using Default Scheduler")
-            scheduler = Scheduler(robot=fetch_robot, config_path=config_path)
-
-        # Use the benchmark-provided world position as the object point cloud (1x3)
-        object_pcd: np.ndarray = np.asarray(task["position"], dtype=np.float32).reshape(
-            -1, 3
-        )
-
-        # Get target object name and start monitoring
-        target_actor_name: str = object_actors[task["model_id"]]
-        monitor_cfg = config.get("monitor", {})
-        sim_env.start_monitoring(
-            target_actor_name,
-            hold_seconds=float(monitor_cfg.get("hold_seconds", 0.0)),
-            contact_force_threshold=float(
-                monitor_cfg.get("contact_force_threshold", 0.001)
-            ),
-        )
-
-        # Start trajectory recording if enabled
-        if save_trajectory:
-            sim_env.start_trajectory_recording()
-
-        # Execute grasp attempt (single trial)
-        success: bool
-        message: str
-        success, message = scheduler.grasp_anywhere(
-            object_pcd, max_attempts=5, target_model_id=target_actor_name
-        )
-        sim_env.raise_if_background_failed()
-
-        # Arm the hold timer AFTER the grasp stage (which includes lifting back to pre-grasp).
-        sim_env.arm_hold_monitoring()
-
-        # Wait at the lifted pose before stopping monitoring so lift-and-hold can be evaluated.
-        # Keep this intentionally simple: sleep in wall-time while the env background loop keeps stepping.
-        time.sleep(
-            float(
-                monitor_cfg.get(
-                    "post_grasp_wait_s",
-                    float(monitor_cfg.get("hold_seconds", 0.0)) + 0.2,
-                )
-            )
-        )
-        sim_env.raise_if_background_failed()
-
-        # Stop monitoring and get results
-        sim_env.stop_monitoring()
-        has_collision: bool
-        has_success: bool
-        has_hold_success: bool
-        (
-            has_collision,
-            has_success,
-            has_hold_success,
-            collision_pairs,
-        ) = sim_env.get_hold_monitoring_results()
-
-        task_result["collision_detected"] = has_collision
-        task_result["collision_pairs"] = collision_pairs
-        task_result["gripper_touched_object"] = bool(has_success)
-        task_result["success"] = bool(has_hold_success) and not has_collision
-        task_result["hold_success"] = bool(has_hold_success)
-
-        dynamic_requirement_failed = False
-        if sim_env.benchmark_manager.enabled:
-            dynamic_metrics = sim_env.benchmark_manager.get_task_metrics()
-            task_result["dynamic_metrics"] = dynamic_metrics
-            task_result["dynamic_path_affected"] = bool(dynamic_metrics["path_changed"])
-            results["summary"]["dynamic_tasks"] += 1
-            if dynamic_metrics["obstacle_spawned"]:
-                results["summary"]["dynamic_obstacle_spawned_tasks"] += 1
-            if dynamic_metrics["path_changed"]:
-                results["summary"]["dynamic_path_affected_tasks"] += 1
-            results["summary"]["dynamic_replans"] += int(
-                dynamic_metrics["replan_count"]
-            )
-
-            require_path_change = bool(
-                benchmark_cfg.get("require_dynamic_path_change", True)
-            )
-            if require_path_change and not task_result["dynamic_path_affected"]:
-                task_result["success"] = False
-                dynamic_requirement_failed = True
-                results["summary"]["dynamic_interaction_failures"] += 1
-
-        # Save trajectory if enabled
-        if save_trajectory:
-            trajectory = sim_env.stop_trajectory_recording()
-            # Save trajectory to .npy file
-            if trajectory is not None and trajectory_dir is not None:
-                traj_filename = f"{scene_id}_task{task_idx:03d}_{task['model_id']}.npy"
-                traj_path = os.path.join(trajectory_dir, traj_filename)
-                np.save(traj_path, trajectory)
-                task_result["trajectory_file"] = traj_filename
-
-        # Determine final task outcome
-        if task_result["success"]:
-            results["summary"]["successful_tasks"] += 1
-        else:
-            results["summary"]["failed_tasks"] += 1
-            if dynamic_requirement_failed:
-                task_result["failure_reason"] = "dynamic_path_unaffected"
-            elif has_collision:
-                task_result["failure_reason"] = "collision"
-                results["summary"]["collision_failures"] += 1
-            elif success:  # Grasp stage returns success but hold stage fails
-                task_result["failure_reason"] = "grasping_failure"
-                results["summary"]["grasping_failures"] += 1
-            elif "IK_FAILED" in message:
-                task_result["failure_reason"] = "ik_failure"
-                results["summary"]["ik_failures"] += 1
-            elif "OUT_OF_REACHABILITY" in message:
-                task_result["failure_reason"] = "out_of_reachability"
-                results["summary"]["out_of_reachability"] += 1
-            elif "PERCEPTION_FAILURE" in message:
-                task_result["failure_reason"] = "perception_failure"
-                results["summary"]["perception_failure"] += 1
-            else:
-                task_result["failure_reason"] = "planning_failure"
-                results["summary"]["planning_failures"] += 1
-
-        results["summary"]["total_tasks"] += 1
-        scene_results["tasks"].append(task_result)
-
-        # Calculate scene success rate incrementally
-        if scene_results["tasks"]:
-            scene_success_count = sum(1 for t in scene_results["tasks"] if t["success"])
-            scene_results["scene_success_rate"] = scene_success_count / len(
-                scene_results["tasks"]
-            )
-
-        log.info(
-            f"Task {task_idx+1} result: {'SUCCESS' if task_result['success'] else 'FAILED'} | "
-            f"Collision Free: {not has_collision} | Hold success: {task_result['hold_success']}"
-        )
-        if sim_env.benchmark_manager.enabled:
-            log.info(
-                "Dynamic obstacle: "
-                f"spawned={task_result['dynamic_metrics']['obstacle_spawned']} | "
-                f"path_changed={task_result['dynamic_path_affected']} | "
-                f"replans={task_result['dynamic_metrics']['replan_count']}"
-            )
-
-        # Save results incrementally (Disabled in worker)
-        # with open(results_file, "w") as f:
-        #     json.dump(results, f, indent=2)
-
-    sim_env.close()
-    return scene_id, scene_results, results["summary"]
-
-
-def run_benchmark() -> None:
-    """
-    Run ManiSkill benchmark with real-time collision and success monitoring.
-
-    Logic:
-    1. For each object: Reset environment, place all objects
-    2. Start monitoring, execute grasp (single attempt), stop monitoring
-    3. Monitoring runs in environment step loop, stops motion on collision or success
-    4. SUCCESS if gripper touched AND no collision, otherwise FAIL
-    5. Move to next object
-
-    Success: Gripper contacts target OR distance <= 0.08m, AND no non-gripper collisions
-    Collision: Non-gripper robot link contacts environment (gripper contacts ignored)
-    """
-    from grasp_anywhere.utils.logger import log
-
-    # log.info("Starting ManiSkill Benchmark")
-    # Load benchmark data
-    benchmark_path: str = "resources/grasp_benchmark.json"
-    with open(benchmark_path, "r") as f:
-        benchmark_data: dict[str, dict | list | str | int | float | None] = json.load(f)
-
-    # Initialize results tracking
-    results: dict[str, str | dict | int] = {
-        "timestamp": datetime.now().isoformat(),
-        "config": {},
-        "scenes": {},
-        "summary": {
-            "total_tasks": 0,
-            "successful_tasks": 0,
-            "failed_tasks": 0,
-            "collision_failures": 0,
-            "grasping_failures": 0,
-            "out_of_reachability": 0,
-            "perception_failure": 0,
-            "planning_failures": 0,
-            "ik_failures": 0,
-            "dynamic_tasks": 0,
-            "dynamic_obstacle_spawned_tasks": 0,
-            "dynamic_path_affected_tasks": 0,
-            "dynamic_replans": 0,
-            "dynamic_interaction_failures": 0,
-        },
-    }
-
-    # Create parser
-    parser = argparse.ArgumentParser(description="Run ManiSkill Benchmark")
-    parser.add_argument(
-        "-p",
-        "--parallel",
-        action="store_true",
-        help="Run benchmark in parallel using multiprocessing (offline mode)",
-    )
-    parser.add_argument(
-        "-n",
-        "--num-processes",
-        type=int,
-        default=10,
-        help="Number of parallel processes to use (default: 10)",
-    )
-    parser.add_argument(
-        "-c",
-        "--config",
-        type=str,
-        default="grasp_anywhere/configs/maniskill_fetch.yaml",
-        help="Path to configuration file (default: grasp_anywhere/configs/maniskill_fetch.yaml)",
-    )
-    parser.add_argument(
-        "-t",
-        "--save-trajectory",
-        action="store_true",
-        help="Save executed trajectories for each task",
-    )
-    parser.add_argument(
-        "-g",
-        "--gpus",
-        type=str,
-        default="2,3",
-        help="Comma-separated list of GPU IDs to use (default: 2,3)",
-    )
-    parser.add_argument(
-        "--scenes",
-        nargs="+",
-        default=None,
-        help="Optional scene IDs for a diagnostic/calibration subset",
-    )
-    parser.add_argument(
-        "--task-ids",
-        nargs="+",
-        type=int,
-        default=None,
-        help="Optional zero-based task IDs within each selected scene",
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-p", "--parallel", action="store_true", help="Run scenes in parallel without a viewer")
+    parser.add_argument("-n", "--num-processes", type=int, default=10)
+    parser.add_argument("-c", "--config", default="grasp_anywhere/configs/maniskill_fetch.yaml")
+    parser.add_argument("-t", "--save-trajectory", action="store_true")
+    parser.add_argument("-g", "--gpus", default="2,3", help="Comma-separated CUDA device IDs")
+    parser.add_argument("--benchmark", type=Path, default=Path("resources/grasp_benchmark.json"))
+    parser.add_argument("--scenes", nargs="+", help="Limit the run to these benchmark scene IDs")
+    parser.add_argument("--task-ids", nargs="+", type=int, help="Zero-based task IDs in each selected scene")
+    parser.add_argument("--map-source", choices=("canonical", "live_depth"), default="canonical")
+    parser.add_argument("--maps-dir", type=Path, help="Directory containing the three Fetch kinematic maps")
+    parser.add_argument("--seed", type=int, help="Derive deterministic local planner seeds per task")
+    parser.add_argument("--minimum-lift-m", type=float, help="Minimum object center rise throughout the stable hold")
+    parser.add_argument("--command-lift-m", type=float, help="Override the planner's post-grasp retreat with a vertical lift")
+    parser.add_argument("--headless", action="store_true", help="Disable the viewer, preserving head RGB-D rendering")
+    parser.add_argument("--sim-backend", help="Override the ManiSkill physics backend")
+    parser.add_argument("--render-backend", help="Override the ManiSkill sensor rendering backend")
+    parser.add_argument("--run-dir", type=Path, help="Write results and per-task checkpoints to this directory")
+    parser.add_argument("--resume", action="store_true", help="Resume the same configuration and inputs in --run-dir")
     args = parser.parse_args()
 
+    if args.resume and args.run_dir is None:
+        parser.error("--resume requires --run-dir")
+    if args.num_processes < 1:
+        parser.error("--num-processes must be positive")
+    if args.seed is not None and args.seed < 0:
+        parser.error("--seed must be a nonnegative integer")
+    for flag, value in (
+        ("--minimum-lift-m", args.minimum_lift_m), ("--command-lift-m", args.command_lift_m),
+    ):
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            parser.error(f"{flag} must be finite and positive")
+    try:
+        gpus = [int(gpu.strip()) for gpu in args.gpus.split(",")]
+    except ValueError:
+        parser.error("--gpus must contain comma-separated integer device IDs")
+
+    benchmark_path = args.benchmark.expanduser().resolve()
+    benchmark_data = json.loads(benchmark_path.read_text())
     if args.scenes is not None:
         unknown_scenes = sorted(set(args.scenes) - set(benchmark_data))
         if unknown_scenes:
             parser.error(f"Unknown scene IDs: {', '.join(unknown_scenes)}")
-        benchmark_data = {
-            scene_id: benchmark_data[scene_id] for scene_id in args.scenes
-        }
+        benchmark_data = {scene_id: benchmark_data[scene_id] for scene_id in args.scenes}
+    if not benchmark_data:
+        parser.error("No benchmark scenes were selected.")
+    if args.task_ids is not None:
+        args.task_ids = sorted(set(args.task_ids))
+    for scene_id, scene in benchmark_data.items():
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", scene_id):
+            parser.error(f"Invalid scene ID: {scene_id}")
+        if args.task_ids is not None and not all(0 <= i < len(scene["grasp_tasks"]) for i in args.task_ids):
+            parser.error(f"Task IDs out of range for {scene_id}")
+    if args.map_source == "canonical":
+        missing = [
+            scene_id for scene_id, scene in benchmark_data.items()
+            if (path := canonical_map_path(scene)) is None or not path.is_file()
+        ]
+        if missing:
+            parser.error(
+                f"Missing canonical point clouds for {', '.join(missing)}. "
+                "Supply the scene maps or explicitly select --map-source live_depth."
+            )
 
-    config_path: str = args.config
+    config_path = Path(args.config).expanduser().resolve()
+    run_config = yaml.safe_load(config_path.read_text())
+    planning = run_config.setdefault("planning", {})
+    benchmark = run_config.get("benchmark", {})
+    if args.map_source == "live_depth" and run_config.get("environment", {}).get("scene_mode") == "static":
+        parser.error("--map-source live_depth requires a scene mode that uses camera observations")
+    if args.minimum_lift_m is not None:
+        monitor = run_config.get("monitor", {})
+        hold_seconds = float(monitor.get("hold_seconds", 0))
+        if hold_seconds < 2 or float(monitor.get("post_grasp_wait_s", hold_seconds + 0.2)) < hold_seconds:
+            parser.error("--minimum-lift-m requires at least two seconds of monitored hold")
 
-    # Load config to derive method name for results folder
-    with open(config_path, "r") as f:
-        run_config = yaml.safe_load(f)
+    maps_dir = args.maps_dir.expanduser().resolve() if args.maps_dir is not None else None
+    if maps_dir is not None:
+        for key, filename in MAP_NAMES.items():
+            planning[key] = str(maps_dir / filename)
+        # Preserve the planner's existing behavior when a precomputed costmap was supplied.
+        robot = run_config.setdefault("robot", {})
+        if robot.get("costmap_path") in (None, "None"):
+            robot["costmap_path"] = str(maps_dir / "costmap.npz")
+    map_checksums = {}
+    for key in MAP_NAMES:
+        value = planning.get(key)
+        if value is None or not (map_path := Path(value).expanduser().resolve()).is_file():
+            parser.error(f"Required kinematic map {key} is missing: {value}")
+        planning[key] = str(map_path)
+        map_checksums[key] = sha256_file(map_path)
 
-    # Derive method name from config
-    scheduler_type = run_config.get("planning", {}).get("scheduler_type", "default")
-    enable_dynamic = run_config.get("benchmark", {}).get(
-        "enable_dynamic_challenges", False
-    )
-    velocity_weight = run_config.get("gaze", {}).get("velocity_weight", 1.0)
-
-    # Map scheduler type to method prefix
+    scheduler_type = planning.get("scheduler_type", "default")
     if scheduler_type == "default":
-        # Check if velocity awareness is disabled
-        if velocity_weight == 0.0:
-            method_prefix = "novel"
-        else:
-            method_prefix = "ours"
-    elif scheduler_type == "sequential":
-        method_prefix = "seq"
-    elif scheduler_type == "nav_manip":
-        method_prefix = "nam"
-    elif scheduler_type == "nav_prepose":
-        method_prefix = "nap"  # Nav+Prepose
-    elif scheduler_type == "closed_loop":
-        method_prefix = "clp"  # Closed-Loop Planning
+        prefix = "novel" if run_config.get("gaze", {}).get("velocity_weight", 1.0) == 0 else "ours"
     else:
-        method_prefix = scheduler_type
-
-    method_suffix = "dyn" if enable_dynamic else "static"
-    method_name = f"{method_prefix}_{method_suffix}"
-
-    # Prepare results file with method-based folder structure
-    # Create a unique run folder for this benchmark execution
-    run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_id = uuid.uuid4().hex[:6]
-    results_dir = os.path.join("results", method_name)
-    run_dir = os.path.join(results_dir, f"run_{run_timestamp}_{run_id}")
-    os.makedirs(run_dir, exist_ok=True)
-
-    # Create trajectory directory if saving trajectories
-    trajectory_dir = None
-    if args.save_trajectory:
-        trajectory_dir = os.path.join(run_dir, "trajectories")
-        os.makedirs(trajectory_dir, exist_ok=True)
-
-    results_file = os.path.join(run_dir, "benchmark_results.json")
-    results["config"] = {
-        "config_path": config_path,
+        prefix = {
+            "sequential": "seq", "nav_manip": "nam", "nav_prepose": "nap", "closed_loop": "clp",
+        }.get(scheduler_type, scheduler_type)
+    suffix = "dyn" if benchmark.get("enable_dynamic_challenges", False) else "static"
+    method = f"{prefix}_{suffix}"
+    timestamp = datetime.now()
+    if args.run_dir is None:
+        run_dir = Path("results") / method / f"run_{timestamp:%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}"
+    else:
+        run_dir = args.run_dir.expanduser()
+    run_dir = run_dir.resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    no_render = args.parallel or args.headless
+    planned_tasks = sum(len(scene["grasp_tasks"]) for scene in benchmark_data.values())
+    if args.task_ids is not None:
+        planned_tasks = len(benchmark_data) * len(args.task_ids)
+    effective_config = yaml.safe_dump(run_config, sort_keys=True)
+    provenance = {
+        "config_path": str(config_path),
+        "config_sha256": hashlib.sha256(effective_config.encode()).hexdigest(),
         "scheduler_type": scheduler_type,
-        "method_name": method_name,
-        "replanning_check_interval_s": run_config.get("planning", {}).get(
-            "replanning_check_interval_s",
-            0.5,
-        ),
-        "nav_trigger_distance": run_config.get("benchmark", {}).get(
-            "nav_trigger_distance", 1.7
-        ),
-        "benchmark": run_config.get("benchmark", {}),
+        "method_name": method,
+        "replanning_check_interval_s": planning.get("replanning_check_interval_s", 0.5),
+        "nav_trigger_distance": benchmark.get("nav_trigger_distance", 1.7),
+        "benchmark": benchmark,
+        "benchmark_path": str(benchmark_path),
+        "benchmark_sha256": sha256_file(benchmark_path),
         "scenes": args.scenes,
         "task_ids": args.task_ids,
+        "map_source": args.map_source,
+        "map_sha256": map_checksums,
+        "seed": args.seed,
+        "minimum_lift_m": args.minimum_lift_m,
+        "command_lift_m": args.command_lift_m,
+        "headless": no_render,
+        "sim_backend": args.sim_backend,
+        "render_backend": args.render_backend,
+        "save_trajectory": args.save_trajectory,
     }
-    log.info(f"Method: {method_name} | Results will be saved to: {run_dir}")
 
-    args_list = [
-        (
-            scene_id,
-            scene_data,
-            config_path,
-            args.parallel,
-            args.save_trajectory,
-            trajectory_dir,
-            args.task_ids,
-        )
-        for scene_id, scene_data in benchmark_data.items()
-    ]
+    results_file = run_dir / "benchmark_results.json"
+    with (run_dir / ".run.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error(f"A benchmark process already owns {run_dir}")
+        if args.resume:
+            if not results_file.is_file():
+                parser.error(f"No saved benchmark to resume in {run_dir}")
+            previous = json.loads(results_file.read_text())
+            if previous["config"] != provenance:
+                parser.error("Resume requires the same benchmark, configuration, and map contents")
+            timestamp_text = previous["timestamp"]
+        else:
+            if results_file.exists() or (run_dir / "tasks").exists():
+                parser.error(f"{run_dir} already contains benchmark data. Use --resume or a fresh directory.")
+            timestamp_text = timestamp.isoformat()
 
-    if args.parallel:
-        # Use multiprocessing to process scenes in parallel
-        num_processes = args.num_processes
+        config_snapshot = run_dir / "effective_config.yaml"
+        config_snapshot.write_text(effective_config)
+        trajectory_dir = run_dir / "trajectories" if args.save_trajectory else None
+        if trajectory_dir is not None:
+            trajectory_dir.mkdir(exist_ok=True)
+        results = {
+            "timestamp": timestamp_text, "config": provenance, "scenes": {},
+            "summary": empty_summary(), "planned_tasks": planned_tasks,
+        }
+        write_json(results_file, results)
+        log.info("%s | %s planned tasks | Checkpoints: %s", method, planned_tasks, run_dir / "tasks")
 
-        # Distribute processes across specified GPUs
-        gpus = [int(g.strip()) for g in args.gpus.split(",")]
-        gpu_queue = multiprocessing.Queue()
-        for i in range(num_processes):
-            gpu_queue.put(gpus[i % len(gpus)])
+        jobs = [
+            (
+                scene_id, scene, str(config_snapshot), no_render, trajectory_dir,
+                args.task_ids, args.map_source, args.seed, args.minimum_lift_m, args.command_lift_m,
+                run_dir / "tasks", args.sim_backend, args.render_backend,
+            )
+            for scene_id, scene in benchmark_data.items()
+        ]
 
-        log.info(
-            f"Running benchmark with {num_processes} parallel processes distributed on GPUs {gpus}..."
-        )
+        def save_scene(scene_result):
+            scene_id, measured, summary = scene_result
+            results["scenes"][scene_id] = measured
+            for key, value in summary.items():
+                results["summary"][key] += value
+            write_json(results_file, results)
 
-        with multiprocessing.Pool(
-            processes=num_processes, initializer=init_worker, initargs=(gpu_queue,)
-        ) as pool:
-            for scene_id, s_results, s_summary in pool.imap_unordered(
-                process_single_scene, args_list
-            ):
-                results["scenes"][scene_id] = s_results
+        if args.parallel:
+            context = multiprocessing.get_context("spawn")
+            workers = min(len(jobs), args.num_processes)
+            queue = context.Queue()
+            for index in range(workers):
+                queue.put(gpus[index % len(gpus)])
+            with ProcessPoolExecutor(
+                max_workers=workers, mp_context=context, initializer=init_worker, initargs=(queue,),
+            ) as pool:
+                futures = {pool.submit(process_single_scene, job): job[0] for job in jobs}
+                for future in as_completed(futures):
+                    try:
+                        save_scene(future.result())
+                    except Exception:
+                        log.exception("Benchmark scene %s stopped before completion", futures[future])
+                        for pending in futures:
+                            pending.cancel()
+                        raise
+        else:
+            for job in jobs:
+                save_scene(process_single_scene(job))
 
-                # Update summary statistics
-                for k, v in s_summary.items():
-                    if k in results["summary"]:
-                        results["summary"][k] += v
-
-                # Save results incrementally
-                with open(results_file, "w") as f:
-                    json.dump(results, f, indent=2)
-    else:
-        # Run sequentially (allows visualization)
-        log.info("Running benchmark sequentially...")
-        for scene_args in args_list:
-            # if scene_args[0] != "scene_3":
-            #     print(f"Skipping scene {scene_args[0]}")
-            #     continue
-            scene_id, s_results, s_summary = process_single_scene(scene_args)
-            results["scenes"][scene_id] = s_results
-
-            # Update summary statistics
-            for k, v in s_summary.items():
-                if k in results["summary"]:
-                    results["summary"][k] += v
-
-            # Save results incrementally
-            with open(results_file, "w") as f:
-                json.dump(results, f, indent=2)
-
-    # Calculate and print summary
-    overall_success_rate = (
-        (results["summary"]["successful_tasks"] / results["summary"]["total_tasks"])
-        if results["summary"]["total_tasks"] > 0
-        else 0.0
-    )
-
-    log.info("\n" + "=" * 60)
-    log.info(
-        f"Total: {results['summary']['total_tasks']} | "
-        f"Success: {results['summary']['successful_tasks']} | Failed: {results['summary']['failed_tasks']}"
-    )
-    log.info(
-        f"Collision failures: {results['summary']['collision_failures']} | "
-        f"Grasping failures: {results['summary']['grasping_failures']} | "
-        f"Out of reachability: {results['summary']['out_of_reachability']} | "
-        f"Planning failures: {results['summary']['planning_failures']} | "
-        f"IK failures: {results['summary']['ik_failures']}"
-    )
-    if results["summary"]["dynamic_tasks"]:
-        log.info(
-            "Dynamic interaction: "
-            f"spawned={results['summary']['dynamic_obstacle_spawned_tasks']}/"
-            f"{results['summary']['dynamic_tasks']} | "
-            f"path changed={results['summary']['dynamic_path_affected_tasks']}/"
-            f"{results['summary']['dynamic_tasks']} | "
-            f"replans={results['summary']['dynamic_replans']} | "
-            "unaffected trials="
-            f"{results['summary']['dynamic_interaction_failures']}"
-        )
-    log.info(f"Success rate: {overall_success_rate:.1%}")
-    log.info("=" * 60)
-
-    # Final save
-    with open(results_file, "w") as f:
-        json.dump(results, f, indent=2)
-    log.info(f"Final results saved to: {results_file}")
+        measured = results["summary"]["total_tasks"]
+        if measured != planned_tasks:
+            raise RuntimeError(f"Expected {planned_tasks} measured trials, but received {measured}")
+        successful = results["summary"]["successful_tasks"]
+        log.info("Success rate: %.1f%% (%s/%s)", 100 * successful / measured, successful, measured)
+        log.info("Final results saved to: %s", results_file)
 
 
 if __name__ == "__main__":
-    multiprocessing.set_start_method("spawn")
     run_benchmark()
